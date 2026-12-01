@@ -12,7 +12,7 @@ workflows:
           set -eu
           cd "$CM_BUILD_DIR"
           ARCHIVE=''
-          for NAME in             'DZM-1.4.6-YouTube-Facebook-StartupFix-FullSource.zip'             'DZM-1.4.6-YouTube-Facebook-FastMedia-FullSource.zip'; do
+          for NAME in             'DZM-1.4.6.zip'             'DZM-1.4.6.zip'; do
             ARCHIVE="$(find . \( -name .git -o -name .gradle -o -name build \) -prune -o -type f -name "$NAME" -print | sed -n '1p')"
             [ -z "$ARCHIVE" ] || break
           done
