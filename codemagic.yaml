@@ -11,25 +11,57 @@ workflows:
         script: |
           set -eu
           cd "$CM_BUILD_DIR"
-          ARCHIVE=''
-          for NAME in             'DZM-1.4.6.zip'             'DZM-1.4.6.zip'; do
-            ARCHIVE="$(find . \( -name .git -o -name .gradle -o -name build \) -prune -o -type f -name "$NAME" -print | sed -n '1p')"
-            [ -z "$ARCHIVE" ] || break
-          done
 
-          ROOT="$CM_BUILD_DIR"
-          if [ -n "$ARCHIVE" ]; then
+          find_project() {
+            while IFS= read -r SETTINGS; do
+              DIR="$(dirname "$SETTINGS")"
+              if [ -f "$DIR/gradlew" ] && [ -f "$DIR/app/build.gradle.kts" ]; then
+                printf '%s\n' "$DIR"
+                return 0
+              fi
+            done < <(find "$1" \( -name .git -o -name .gradle -o -name build \) -prune -o -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print)
+          }
+
+          PROJECT_DIR="$(find_project "$CM_BUILD_DIR")"
+          if [ -z "$PROJECT_DIR" ]; then
+            ARCHIVE=''
+            for NAME in 'DZM-1.4.6-tab-manager-full-source.zip' 'DZM-1.4.6-tab-manager-full-source' 'DZM-1.4.6.zip'; do
+              ARCHIVE="$(find "$CM_BUILD_DIR" \( -name .git -o -name .gradle -o -name build \) -prune -o -type f -iname "$NAME" -print | sed -n '1p')"
+              [ -z "$ARCHIVE" ] || break
+            done
+
+            if [ -z "$ARCHIVE" ]; then
+              while IFS= read -r CANDIDATE; do
+                CONTENTS="$(unzip -Z1 "$CANDIDATE" 2>/dev/null)" || continue
+                if printf '%s\n' "$CONTENTS" | grep -Eq '(^|/)settings\.gradle(\.kts)?$' &&
+                   printf '%s\n' "$CONTENTS" | grep -Eq '(^|/)gradlew$' &&
+                   printf '%s\n' "$CONTENTS" | grep -Eq '(^|/)app/build\.gradle\.kts$'; then
+                  if [ -n "$ARCHIVE" ]; then
+                    echo 'ERROR: Multiple Gradle source ZIPs found. Keep only the intended source ZIP.' >&2
+                    exit 1
+                  fi
+                  ARCHIVE="$CANDIDATE"
+                fi
+              done < <(find "$CM_BUILD_DIR" \( -name .git -o -name .gradle -o -name build \) -prune -o -type f -iname '*.zip' -print)
+            fi
+
+            if [ -z "$ARCHIVE" ]; then
+              echo 'ERROR: No DownloadZone source ZIP or extracted Gradle project found in the selected build branch.' >&2
+              echo 'ZIP files visible in the checkout:' >&2
+              find "$CM_BUILD_DIR" -name .git -prune -o -type f -iname '*.zip' -print >&2
+              exit 1
+            fi
+
             ROOT="$(mktemp -d "$CM_BUILD_DIR/extracted-project.XXXXXX")"
+            printf 'Found source archive: %s\n' "$ARCHIVE"
             unzip -q "$ARCHIVE" -d "$ROOT"
-            printf 'Extracted %s\n' "$ARCHIVE"
+            PROJECT_DIR="$(find_project "$ROOT")"
           fi
 
-          SETTINGS="$(find "$ROOT" \( -name .git -o -name .gradle -o -name build \) -prune -o -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print | sed -n '1p')"
-          if [ -z "$SETTINGS" ]; then
-            echo 'ERROR: Add the DownloadZone source ZIP or extracted Gradle project to the Codemagic build branch.' >&2
+          if [ -z "$PROJECT_DIR" ]; then
+            echo 'ERROR: No complete Gradle project found. Expected settings.gradle(.kts), gradlew and app/build.gradle.kts in the same project.' >&2
             exit 1
           fi
-          PROJECT_DIR="$(dirname "$SETTINGS")"
           test -f "$PROJECT_DIR/gradlew" || { echo 'ERROR: Gradle wrapper missing' >&2; exit 1; }
           test -f "$PROJECT_DIR/app/build.gradle.kts" || { echo 'ERROR: App Gradle file missing' >&2; exit 1; }
           grep -Eq '^[[:space:]]*compileSdk[[:space:]]*=[[:space:]]*37([[:space:]]|$)' "$PROJECT_DIR/app/build.gradle.kts" || {
@@ -38,6 +70,7 @@ workflows:
           }
           chmod +x "$PROJECT_DIR/gradlew"
           printf '%s' "$PROJECT_DIR" > "$CM_BUILD_DIR/.dz-project-dir"
+          printf 'Gradle project found: %s\n' "$PROJECT_DIR"
 
       - name: Prepare Android SDK 37 on the Codemagic machine
         script: |
