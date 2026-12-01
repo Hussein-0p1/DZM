@@ -1,0 +1,124 @@
+workflows:
+  downloadzone-release:
+    name: DownloadZone 1.4.6 Release (SDK 37)
+    max_build_duration: 120
+    environment:
+      java: '21'
+      groups:
+        - downloadzone_signing
+    scripts:
+      - name: Open the DownloadZone source ZIP
+        script: |
+          set -eu
+          cd "$CM_BUILD_DIR"
+          ARCHIVE=''
+          for NAME in             'DZM-1.4.6-YouTube-Facebook-StartupFix-FullSource.zip'             'DZM-1.4.6-YouTube-Facebook-FastMedia-FullSource.zip'; do
+            ARCHIVE="$(find . \( -name .git -o -name .gradle -o -name build \) -prune -o -type f -name "$NAME" -print | sed -n '1p')"
+            [ -z "$ARCHIVE" ] || break
+          done
+
+          ROOT="$CM_BUILD_DIR"
+          if [ -n "$ARCHIVE" ]; then
+            ROOT="$(mktemp -d "$CM_BUILD_DIR/extracted-project.XXXXXX")"
+            unzip -q "$ARCHIVE" -d "$ROOT"
+            printf 'Extracted %s\n' "$ARCHIVE"
+          fi
+
+          SETTINGS="$(find "$ROOT" \( -name .git -o -name .gradle -o -name build \) -prune -o -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print | sed -n '1p')"
+          if [ -z "$SETTINGS" ]; then
+            echo 'ERROR: Add the DownloadZone source ZIP or extracted Gradle project to the Codemagic build branch.' >&2
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$SETTINGS")"
+          test -f "$PROJECT_DIR/gradlew" || { echo 'ERROR: Gradle wrapper missing' >&2; exit 1; }
+          test -f "$PROJECT_DIR/app/build.gradle.kts" || { echo 'ERROR: App Gradle file missing' >&2; exit 1; }
+          grep -Eq '^[[:space:]]*compileSdk[[:space:]]*=[[:space:]]*37([[:space:]]|$)' "$PROJECT_DIR/app/build.gradle.kts" || {
+            echo 'ERROR: This workflow expects compileSdk = 37.' >&2
+            exit 1
+          }
+          chmod +x "$PROJECT_DIR/gradlew"
+          printf '%s' "$PROJECT_DIR" > "$CM_BUILD_DIR/.dz-project-dir"
+
+      - name: Prepare Android SDK 37 on the Codemagic machine
+        script: |
+          set -eu
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Codemagic must provide an Android SDK path}}"
+          export ANDROID_HOME="$SDK_ROOT" ANDROID_SDK_ROOT="$SDK_ROOT"
+          BUILD_TOOLS="$SDK_ROOT/build-tools/36.0.0"
+
+          has_platform() {
+            test -f "$SDK_ROOT/platforms/android-37.0/android.jar" ||
+              test -f "$SDK_ROOT/platforms/android-37/android.jar"
+          }
+          has_build_tools() {
+            test -x "$BUILD_TOOLS/apksigner" && test -x "$BUILD_TOOLS/zipalign"
+          }
+
+          if ! has_platform || ! has_build_tools; then
+            case "$(uname -s)" in
+              Darwin) TOOLS_OS=mac ;;
+              Linux) TOOLS_OS=linux ;;
+              *) echo 'ERROR: Unsupported host for Android SDK installation.' >&2; exit 1 ;;
+            esac
+            TOOLS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dz-sdk.XXXXXX")"
+            trap 'rm -f "$TOOLS_DIR/tools.zip"' EXIT
+            curl --fail --location --silent --show-error --retry 3 \
+              -o "$TOOLS_DIR/tools.zip" \
+              "https://dl.google.com/android/repository/commandlinetools-${TOOLS_OS}-15641748_latest.zip"
+            unzip -q "$TOOLS_DIR/tools.zip" -d "$TOOLS_DIR"
+            SDKMANAGER="$TOOLS_DIR/cmdline-tools/bin/sdkmanager"
+            (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null)
+            if ! has_platform; then
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install 'platforms;android-37.0' ||
+                "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install 'platforms;android-37'
+            fi
+            if ! has_build_tools; then
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install 'build-tools;36.0.0'
+            fi
+          fi
+          has_platform || { echo 'ERROR: Android SDK 37 platform missing.' >&2; exit 1; }
+          has_build_tools || { echo 'ERROR: Android Build Tools 36.0.0 missing.' >&2; exit 1; }
+          printf '%s' "$SDK_ROOT" > "$CM_BUILD_DIR/.dz-sdk-root"
+
+      - name: Build release APK
+        script: |
+          set -eu
+          PROJECT_DIR="$(cat "$CM_BUILD_DIR/.dz-project-dir")"
+          SDK_ROOT="$(cat "$CM_BUILD_DIR/.dz-sdk-root")"
+          export ANDROID_HOME="$SDK_ROOT" ANDROID_SDK_ROOT="$SDK_ROOT"
+          cd "$PROJECT_DIR"
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Sign and verify release APK
+        script: |
+          set -eu
+          : "${CM_KEYSTORE_BASE64:?Missing Secret CM_KEYSTORE_BASE64 in downloadzone_signing}"
+          : "${CM_KEYSTORE_PASSWORD:?Missing Secret CM_KEYSTORE_PASSWORD in downloadzone_signing}"
+          : "${CM_KEY_ALIAS:?Missing Secret CM_KEY_ALIAS in downloadzone_signing}"
+          : "${CM_KEY_PASSWORD:?Missing Secret CM_KEY_PASSWORD in downloadzone_signing}"
+          PROJECT_DIR="$(cat "$CM_BUILD_DIR/.dz-project-dir")"
+          SDK_ROOT="$(cat "$CM_BUILD_DIR/.dz-sdk-root")"
+          APK="$PROJECT_DIR/app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "$APK" || { echo 'ERROR: Unsigned release APK missing.' >&2; exit 1; }
+          umask 077
+          SIGNING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dz-signing.XXXXXX")"
+          KEYSTORE="$SIGNING_DIR/release.keystore"
+          ALIGNED="$SIGNING_DIR/aligned.apk"
+          SIGNED="$SIGNING_DIR/signed.apk"
+          trap 'rm -f "$KEYSTORE" "$ALIGNED" "$SIGNED" "$SIGNED.idsig"; rmdir "$SIGNING_DIR"' EXIT
+          printf '%s' "$CM_KEYSTORE_BASE64" | openssl base64 -d -A > "$KEYSTORE"
+          test -s "$KEYSTORE" || { echo 'ERROR: Decoded keystore is empty.' >&2; exit 1; }
+
+          BUILD_TOOLS="$SDK_ROOT/build-tools/36.0.0"
+          "$BUILD_TOOLS/zipalign" -P 16 -f 4 "$APK" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" sign --v4-signing-enabled false \
+            --ks "$KEYSTORE" --ks-key-alias "$CM_KEY_ALIAS" \
+            --ks-pass env:CM_KEYSTORE_PASSWORD --key-pass env:CM_KEY_PASSWORD \
+            --out "$SIGNED" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$SIGNED"
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$SIGNED"
+          mkdir -p "$CM_BUILD_DIR/release-artifacts"
+          mv "$SIGNED" "$CM_BUILD_DIR/release-artifacts/DownloadZone-1.4.6-release.apk"
+    artifacts:
+      - release-artifacts/*.apk
+      - '**/app/build/outputs/mapping/release/mapping.txt'
